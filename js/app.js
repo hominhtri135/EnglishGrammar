@@ -30,6 +30,8 @@ import {
   getModeSourceCount,
   isTopicAvailableForSettings,
   isModeAvailableForSettings,
+  getEffectiveEnabledModes,
+  reconcileSelection,
   estimateTopicModePool,
   syncSplitPreview,
   renderTopicsByCategory,
@@ -1057,47 +1059,7 @@ const USER_BASE_KEYS = new Set([
 ]);
 
 function reconcileSelectionForBank(settingsObj, manifest, { allowFallback = false } = {}) {
-  if (!manifest || !settingsObj || settingsObj.useExpandedBank !== false) {
-    return {
-      selectedTopics: [...(settingsObj?.selectedTopics || [])],
-      enabledModes: [...(settingsObj?.enabledModes || [])],
-      changed: false,
-    };
-  }
-
-  const rawTopics = Array.isArray(settingsObj.selectedTopics) ? settingsObj.selectedTopics : [];
-  let nextTopics = rawTopics.filter((id) => {
-    const t = state.topicMap.get(id);
-    return t && isTopicAvailableForSettings(t, settingsObj);
-  });
-  if (allowFallback && nextTopics.length === 0) {
-    const ps = state.topicMap.get('present_simple');
-    if (ps && isTopicAvailableForSettings(ps, settingsObj)) {
-      nextTopics = ['present_simple'];
-    } else {
-      const firstAvail = (manifest.topics || []).find((t) =>
-        isTopicAvailableForSettings(t, settingsObj)
-      );
-      nextTopics = firstAvail ? [firstAvail.id] : [];
-    }
-  }
-
-  const probe = { ...settingsObj, selectedTopics: nextTopics };
-  const rawModes = Array.isArray(settingsObj.enabledModes) ? settingsObj.enabledModes : [];
-  let nextModes = MODE_ORDER.filter(
-    (m) => rawModes.includes(m) && isModeAvailableForSettings(m, manifest, probe)
-  );
-  if (allowFallback && nextModes.length === 0) {
-    nextModes = MODE_ORDER.filter((m) => isModeAvailableForSettings(m, manifest, probe));
-  }
-
-  const changed =
-    nextTopics.length !== rawTopics.length ||
-    nextTopics.some((id, i) => id !== rawTopics[i]) ||
-    nextModes.length !== rawModes.length ||
-    nextModes.some((m, i) => m !== rawModes[i]);
-
-  return { selectedTopics: nextTopics, enabledModes: nextModes, changed };
+  return reconcileSelection(settingsObj, manifest, { allowFallback });
 }
 
 function getEligibleWrongEntries(settings = state.settings) {
@@ -1850,6 +1812,7 @@ function syncModeSelectionInPlace() {
   const summary = computeSetupSummary();
   syncCountControls(dom.countControls, {
     settings: state.settings,
+    manifest: state.manifest,
     modeQuotas: summary.modeQuotas,
     animate: true,
   });
@@ -1877,9 +1840,8 @@ function syncContextPillsInPlace() {
 
 function updateTopicSelection(selectedTopics) {
   const prev = state.settings;
-  const useExpanded = prev.useExpandedBank !== false;
   let nextTopics = Array.isArray(selectedTopics) ? [...selectedTopics] : [];
-  if (!useExpanded && state.manifest) {
+  if (state.manifest) {
     nextTopics = nextTopics.filter((id) => {
       const t = state.topicMap.get(id);
       return t && isTopicAvailableForSettings(t, prev);
@@ -1888,15 +1850,13 @@ function updateTopicSelection(selectedTopics) {
 
   const nextPatch = { selectedTopics: nextTopics };
   let modesChanged = false;
-  if (!useExpanded && state.manifest) {
+  if (state.manifest) {
     const probe = { ...prev, selectedTopics: nextTopics };
-    const prevModes = MODE_ORDER.filter((m) => (prev.enabledModes || []).includes(m));
-    const filteredModes = prevModes.filter((m) =>
-      isModeAvailableForSettings(m, state.manifest, probe)
-    );
+    const rawPrevModes = Array.isArray(prev.enabledModes) ? prev.enabledModes : [];
+    const filteredModes = getEffectiveEnabledModes(probe, state.manifest);
     if (
-      filteredModes.length !== prevModes.length ||
-      filteredModes.some((m, i) => m !== prevModes[i])
+      filteredModes.length !== rawPrevModes.length ||
+      filteredModes.some((m, i) => m !== rawPrevModes[i])
     ) {
       nextPatch.enabledModes = filteredModes;
       modesChanged = true;
@@ -1913,6 +1873,7 @@ function updateTopicSelection(selectedTopics) {
     const summary = computeSetupSummary();
     syncCountControls(dom.countControls, {
       settings: state.settings,
+      manifest: state.manifest,
       modeQuotas: summary.modeQuotas,
       animate: true,
     });
@@ -1959,6 +1920,7 @@ function updateSettings(patch, { rebuildCounts = true, fromPreset = false } = {}
   if (rebuildCounts || bankChanged) {
     syncCountControls(dom.countControls, {
       settings: state.settings,
+      manifest: state.manifest,
       modeQuotas: summary.modeQuotas,
       animate: true,
     });
@@ -2020,9 +1982,7 @@ function computeSetupSummary() {
     const t = state.topicMap.get(id);
     return t && isTopicAvailableForSettings(t, s);
   });
-  const enabledModes = MODE_ORDER.filter(
-    (m) => (s.enabledModes || []).includes(m) && isModeAvailableForSettings(m, manifest, s)
-  );
+  const enabledModes = getEffectiveEnabledModes(s, manifest);
   const modeQuotas = computeModeQuotas({ ...s, enabledModes });
   const plannedTotal = Object.values(modeQuotas).reduce((a, b) => a + b, 0);
   const totalContexts = Array.isArray(manifest?.contexts) ? manifest.contexts.length : 10;
@@ -2127,10 +2087,8 @@ function syncHeaderBadges() {
 function countSeenInSelection(s = state.settings, progress = state.progress) {
   const topics = (s.selectedTopics || []).filter((id) => state.topicMap.has(id));
   if (topics.length === 0) return 0;
-  const modes =
-    Array.isArray(s.enabledModes) && s.enabledModes.length > 0
-      ? MODE_ORDER.filter((m) => s.enabledModes.includes(m))
-      : MODE_ORDER;
+  const activeModes = getEffectiveEnabledModes(s, state.manifest);
+  const modes = activeModes.length > 0 ? activeModes : MODE_ORDER;
   const uniqueIds = new Set();
   const seenMap = progress?.seen || {};
   for (const tid of topics) {
@@ -2247,6 +2205,7 @@ function renderSetup() {
 
   syncCountControls(dom.countControls, {
     settings: state.settings,
+    manifest: state.manifest,
     modeQuotas: summary.modeQuotas,
     animate: false,
   });
@@ -3605,27 +3564,19 @@ function bindEvents() {
             if (next !== cur) triggerPopAnimation(numEl, 'is-bumped', 180);
           }
           syncStepperButtons(stepper, next, 1, 800);
-          const box = target.closest('.total-count-box');
-          const preview = box?.querySelector('.split-preview');
-          if (preview) {
-            const q = computeModeQuotas(state.settings);
-            const enabledModes = MODE_ORDER.filter((m) =>
-              (state.settings.enabledModes || []).includes(m)
-            );
-            syncSplitPreview(preview, enabledModes, q, { animate: false });
-          }
         } else {
           break;
         }
 
         const summary = computeSetupSummary();
-        renderSummaryBar(dom.summaryBar, { summary, settings: state.settings });
-        if (dom.startBtn) {
-          dom.startBtn.disabled = Boolean(summary.errorMsg) || state.isLoadingQuiz;
+        if (scope === 'total') {
+          const preview = target.closest('.total-count-box')?.querySelector('.split-preview');
+          if (preview) {
+            const enabledModes = getEffectiveEnabledModes(state.settings, state.manifest);
+            syncSplitPreview(preview, enabledModes, summary.modeQuotas, { animate: false });
+          }
         }
-        syncPresetChips();
-        syncWizardStepper(summary);
-        syncStickyLaunchBar(summary);
+        syncSummaryAndLaunch(summary);
         break;
       }
       case 'toggle-diff': {
@@ -3679,8 +3630,11 @@ function bindEvents() {
         break;
       }
       case 'reset-seen-selected': {
-        const topics = state.settings.selectedTopics || [];
-        const modes = state.settings.enabledModes || [];
+        const topics = (state.settings.selectedTopics || []).filter((id) => {
+          const t = state.topicMap.get(id);
+          return t && isTopicAvailableForSettings(t, state.settings);
+        });
+        const modes = getEffectiveEnabledModes(state.settings, state.manifest);
         const seenCount = countSeenInSelection();
         if (seenCount === 0 || topics.length === 0) break;
         const scopeLabel = `${formatNumber(seenCount)} câu đã luyện trong ${topics.length} chủ đề & ${modes.length || 4} dạng đang chọn`;
@@ -3702,6 +3656,17 @@ function bindEvents() {
       }
       case 'reset-settings':
         state.settings = resetSettings();
+        if (state.manifest) {
+          const rec = reconcileSelectionForBank(state.settings, state.manifest, {
+            allowFallback: true,
+          });
+          if (rec.changed) {
+            state.settings = saveSettings({
+              selectedTopics: rec.selectedTopics,
+              enabledModes: rec.enabledModes,
+            });
+          }
+        }
         state.activePreset = null;
         captureUserBase(state.settings);
         applySetupLayout();
@@ -3895,6 +3860,17 @@ function bindEvents() {
           onConfirm: () => {
             clearAll();
             state.settings = loadSettings();
+            if (state.manifest) {
+              const rec = reconcileSelectionForBank(state.settings, state.manifest, {
+                allowFallback: true,
+              });
+              if (rec.changed) {
+                state.settings = saveSettings({
+                  selectedTopics: rec.selectedTopics,
+                  enabledModes: rec.enabledModes,
+                });
+              }
+            }
             state.activePreset = null;
             captureUserBase(state.settings);
             state.progress = loadProgress();
@@ -3949,7 +3925,7 @@ function bindEvents() {
         if ('checked' in el) el.checked = false;
         return;
       }
-      const cur = new Set(state.settings.enabledModes || []);
+      const cur = new Set(getEffectiveEnabledModes(state.settings, state.manifest));
       if (el.checked) cur.add(m);
       else cur.delete(m);
       const prev = state.settings;
@@ -4000,13 +3976,12 @@ function bindEvents() {
       state.settings = saveSettings({ totalCount: n });
       handleManualSettingsMutation(prev, ['totalCount']);
       syncStepperButtons(el.closest('.count-stepper'), n, 1, 800);
+      const summary = computeSetupSummary();
       const preview = el.closest('.total-count-box')?.querySelector('.split-preview');
       if (preview) {
-        const q = computeModeQuotas(state.settings);
-        const enabledModes = MODE_ORDER.filter((m) => (state.settings.enabledModes || []).includes(m));
-        syncSplitPreview(preview, enabledModes, q, { animate: false });
+        const enabledModes = getEffectiveEnabledModes(state.settings, state.manifest);
+        syncSplitPreview(preview, enabledModes, summary.modeQuotas, { animate: false });
       }
-      const summary = computeSetupSummary();
       renderSummaryBar(dom.summaryBar, { summary, settings: state.settings });
       if (dom.startBtn) dom.startBtn.disabled = Boolean(summary.errorMsg) || state.isLoadingQuiz;
       syncPresetChips();
@@ -4130,16 +4105,15 @@ function bindEvents() {
       state.settings = saveSettings({ totalCount: n });
       handleManualSettingsMutation(prev, ['totalCount']);
       syncStepperButtons(el.closest('.count-stepper'), n, 1, 800);
+      const summary = computeSetupSummary();
       const box = el.closest('.total-count-box');
       if (box) {
         const preview = box.querySelector('.split-preview');
-        const q = computeModeQuotas(state.settings);
-        const enabledModes = MODE_ORDER.filter((m) => (state.settings.enabledModes || []).includes(m));
+        const enabledModes = getEffectiveEnabledModes(state.settings, state.manifest);
         if (preview) {
-          syncSplitPreview(preview, enabledModes, q, { animate: false });
+          syncSplitPreview(preview, enabledModes, summary.modeQuotas, { animate: false });
         }
       }
-      const summary = computeSetupSummary();
       renderSummaryBar(dom.summaryBar, { summary, settings: state.settings });
       if (dom.startBtn) dom.startBtn.disabled = Boolean(summary.errorMsg) || state.isLoadingQuiz;
       syncPresetChips();
@@ -4368,21 +4342,6 @@ async function init() {
     state.manifest = manifest;
     state.topicMap = new Map((manifest.topics || []).map((t) => [t.id, t]));
     state.contextMap = new Map((manifest.contexts || []).map((c) => [c.id, c]));
-
-    // Prune any stale topic IDs saved from an older catalog
-    const validSelected = (state.settings.selectedTopics || []).filter((id) =>
-      state.topicMap.has(id)
-    );
-    if (validSelected.length !== state.settings.selectedTopics.length) {
-      state.settings = saveSettings({
-        selectedTopics:
-          validSelected.length > 0
-            ? validSelected
-            : manifest.topics?.[0]
-            ? [manifest.topics[0].id]
-            : [],
-      });
-    }
 
     const rec = reconcileSelectionForBank(state.settings, manifest, { allowFallback: true });
     if (rec.changed) {

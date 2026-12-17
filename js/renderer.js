@@ -156,6 +156,55 @@ export function isModeAvailableForSettings(mode, manifest, settings) {
   return scope.some((t) => getModeSourceCount(t.modes?.[mode], useExpanded) > 0);
 }
 
+export function getEffectiveEnabledModes(settings, manifest = null) {
+  const raw = Array.isArray(settings?.enabledModes) ? settings.enabledModes : [];
+  return MODE_ORDER.filter(
+    (m) => raw.includes(m) && (!manifest || isModeAvailableForSettings(m, manifest, settings))
+  );
+}
+
+export function reconcileSelection(settingsObj, manifest, { allowFallback = false } = {}) {
+  if (!manifest || !settingsObj) {
+    return {
+      selectedTopics: [...(settingsObj?.selectedTopics || [])],
+      enabledModes: [...(settingsObj?.enabledModes || [])],
+      changed: false,
+    };
+  }
+
+  const topics = Array.isArray(manifest.topics) ? manifest.topics : [];
+  const topicMap = new Map(topics.map((t) => [t.id, t]));
+  const rawTopics = Array.isArray(settingsObj.selectedTopics) ? settingsObj.selectedTopics : [];
+  let nextTopics = rawTopics.filter((id) => {
+    const t = topicMap.get(id);
+    return t && isTopicAvailableForSettings(t, settingsObj);
+  });
+  if (allowFallback && rawTopics.length > 0 && nextTopics.length === 0) {
+    const ps = topicMap.get('present_simple');
+    if (ps && isTopicAvailableForSettings(ps, settingsObj)) {
+      nextTopics = ['present_simple'];
+    } else {
+      const firstAvail = topics.find((t) => isTopicAvailableForSettings(t, settingsObj));
+      nextTopics = firstAvail ? [firstAvail.id] : [];
+    }
+  }
+
+  const probe = { ...settingsObj, selectedTopics: nextTopics };
+  const rawModes = Array.isArray(settingsObj.enabledModes) ? settingsObj.enabledModes : [];
+  let nextModes = getEffectiveEnabledModes(probe, manifest);
+  if (allowFallback && rawModes.length > 0 && nextModes.length === 0) {
+    nextModes = MODE_ORDER.filter((m) => isModeAvailableForSettings(m, manifest, probe));
+  }
+
+  const changed =
+    nextTopics.length !== rawTopics.length ||
+    nextTopics.some((id, i) => id !== rawTopics[i]) ||
+    nextModes.length !== rawModes.length ||
+    nextModes.some((m, i) => m !== rawModes[i]);
+
+  return { selectedTopics: nextTopics, enabledModes: nextModes, changed };
+}
+
 export function estimateTopicModePool(modeMeta, settings, progress, topicId, mode, totalContexts = 10) {
   const useExpanded = settings?.useExpandedBank !== false;
   const total = getModeSourceCount(modeMeta, useExpanded);
@@ -853,10 +902,10 @@ export function buildCountRowSlotElement(mode, rawVal = 10) {
   `);
 }
 
-export function renderCountControls(container, { settings, modeQuotas }) {
+export function renderCountControls(container, { settings, manifest = null, modeQuotas }) {
   if (!container) return;
   container.textContent = '';
-  const enabledModes = MODE_ORDER.filter((m) => (settings.enabledModes || []).includes(m));
+  const enabledModes = getEffectiveEnabledModes(settings, manifest);
   const isEmpty = enabledModes.length === 0;
   const frag = document.createDocumentFragment();
 
@@ -958,13 +1007,13 @@ export function renderCountControls(container, { settings, modeQuotas }) {
   container.appendChild(frag);
 }
 
-export function syncPerModeCountControls(container, { settings, animate = true }) {
+export function syncPerModeCountControls(container, { settings, manifest = null, animate = true }) {
   if (!container) return false;
   const view = container.querySelector('.count-panel-per-mode');
   const grid = view?.querySelector('.per-mode-grid');
   if (!view || !grid) return false;
 
-  const enabledModes = MODE_ORDER.filter((m) => (settings.enabledModes || []).includes(m));
+  const enabledModes = getEffectiveEnabledModes(settings, manifest);
   const enabledSet = new Set(enabledModes);
   const isEmpty = enabledModes.length === 0;
 
@@ -1256,12 +1305,12 @@ export function syncPerModeCountControls(container, { settings, animate = true }
   return true;
 }
 
-export function syncTotalCountControls(container, { settings, modeQuotas, animate = true }) {
+export function syncTotalCountControls(container, { settings, manifest = null, modeQuotas, animate = true }) {
   if (!container) return false;
   const view = container.querySelector('.count-panel-total');
   if (!view) return false;
 
-  const enabledModes = MODE_ORDER.filter((m) => (settings.enabledModes || []).includes(m));
+  const enabledModes = getEffectiveEnabledModes(settings, manifest);
   const isEmpty = enabledModes.length === 0;
   const val = Math.max(1, Math.min(800, Math.round(Number(settings.totalCount) || 20)));
 
@@ -1291,7 +1340,7 @@ export function syncTotalCountControls(container, { settings, modeQuotas, animat
   return true;
 }
 
-export function syncCountControls(container, { settings, modeQuotas, animate = true }) {
+export function syncCountControls(container, { settings, manifest = null, modeQuotas, animate = true }) {
   if (!container) return;
   const currentViewEl = container.querySelector(':scope > .count-panel-view');
   const currentMode = currentViewEl?.getAttribute('data-count-view') || null;
@@ -1299,14 +1348,14 @@ export function syncCountControls(container, { settings, modeQuotas, animate = t
 
   if (currentMode === targetMode) {
     if (targetMode === 'per_mode') {
-      if (syncPerModeCountControls(container, { settings, animate })) return;
-    } else if (syncTotalCountControls(container, { settings, modeQuotas, animate })) {
+      if (syncPerModeCountControls(container, { settings, manifest, animate })) return;
+    } else if (syncTotalCountControls(container, { settings, manifest, modeQuotas, animate })) {
       return;
     }
   }
 
   const isTabSwitch = currentMode !== null && currentMode !== targetMode;
-  renderCountControls(container, { settings, modeQuotas });
+  renderCountControls(container, { settings, manifest, modeQuotas });
   if (isTabSwitch && animate) {
     const nextView = container.querySelector(':scope > .count-panel-view');
     triggerCountPanelEnter(nextView);

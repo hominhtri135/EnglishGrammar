@@ -42,6 +42,11 @@ import {
   gradeItem,
   gradeQuiz,
 } from '../js/grader.js';
+import {
+  isModeAvailableForSettings,
+  getEffectiveEnabledModes,
+  reconcileSelection,
+} from '../js/renderer.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1687,6 +1692,156 @@ await suite('4. storage (settings, backup round-trip, malformed rejection, scope
     store.clearAll();
     assert.deepEqual(store.loadHistory(), []);
     assert.deepEqual(store.loadProgress(), { seen: {}, wrong: {}, topicStats: {} });
+  });
+
+  await test('partial-mode topic selection prunes unavailable modes and preserves intentional empty arrays', () => {
+    const partialManifest = {
+      topics: [
+        {
+          id: 'present_simple',
+          coreCount: 20,
+          modes: {
+            mc: { available: true, count: 500, core: { count: 10 } },
+            order: { available: true, count: 500, core: { count: 10 } },
+            fill: { available: true, count: 500, core: { count: 0 } },
+            error: { available: true, count: 500, core: { count: 0 } },
+          },
+        },
+        {
+          id: 'cond_1',
+          coreCount: 0,
+          modes: {
+            mc: { available: false, count: 0, core: { count: 0 } },
+            order: { available: true, count: 25, core: { count: 0 } },
+            fill: { available: false, count: 0, core: { count: 0 } },
+            error: { available: true, count: 50, core: { count: 0 } },
+          },
+        },
+        {
+          id: 'empty_topic',
+          coreCount: 0,
+          modes: {
+            mc: { available: false, count: 0, core: { count: 0 } },
+            order: { available: false, count: 0, core: { count: 0 } },
+            fill: { available: false, count: 0, core: { count: 0 } },
+            error: { available: false, count: 0, core: { count: 0 } },
+          },
+        },
+      ],
+    };
+
+    assert.equal(
+      isModeAvailableForSettings('mc', partialManifest, {
+        selectedTopics: ['cond_1'],
+        useExpandedBank: true,
+      }),
+      false
+    );
+    assert.equal(
+      isModeAvailableForSettings('order', partialManifest, {
+        selectedTopics: ['cond_1'],
+        useExpandedBank: true,
+      }),
+      true
+    );
+
+    // getEffectiveEnabledModes never leaks unavailable 'mc' on partial topic
+    assert.deepEqual(
+      getEffectiveEnabledModes(
+        { selectedTopics: ['cond_1'], enabledModes: ['mc'], useExpandedBank: true },
+        partialManifest
+      ),
+      []
+    );
+    assert.deepEqual(
+      getEffectiveEnabledModes(
+        { selectedTopics: ['cond_1'], enabledModes: ['mc', 'order'], useExpandedBank: true },
+        partialManifest
+      ),
+      ['order']
+    );
+
+    // reconcileSelection without fallback prunes unavailable modes in expanded bank
+    const noFallbackMcOnly = reconcileSelection(
+      { selectedTopics: ['cond_1'], enabledModes: ['mc'], useExpandedBank: true },
+      partialManifest,
+      { allowFallback: false }
+    );
+    assert.deepEqual(noFallbackMcOnly, {
+      selectedTopics: ['cond_1'],
+      enabledModes: [],
+      changed: true,
+    });
+
+    const noFallbackMixed = reconcileSelection(
+      { selectedTopics: ['cond_1'], enabledModes: ['mc', 'order'], useExpandedBank: true },
+      partialManifest,
+      { allowFallback: false }
+    );
+    assert.deepEqual(noFallbackMixed, {
+      selectedTopics: ['cond_1'],
+      enabledModes: ['order'],
+      changed: true,
+    });
+
+    // reconcileSelection with allowFallback falls back when non-empty selection becomes empty
+    const fallbackFromMcOnly = reconcileSelection(
+      { selectedTopics: ['cond_1'], enabledModes: ['mc'], useExpandedBank: true },
+      partialManifest,
+      { allowFallback: true }
+    );
+    assert.deepEqual(fallbackFromMcOnly, {
+      selectedTopics: ['cond_1'],
+      enabledModes: ['order', 'error'],
+      changed: true,
+    });
+
+    // Intentionally empty arrays stay empty even when allowFallback is true
+    const keepEmptyModes = reconcileSelection(
+      { selectedTopics: ['cond_1'], enabledModes: [], useExpandedBank: true },
+      partialManifest,
+      { allowFallback: true }
+    );
+    assert.deepEqual(keepEmptyModes, {
+      selectedTopics: ['cond_1'],
+      enabledModes: [],
+      changed: false,
+    });
+
+    const keepEmptyTopics = reconcileSelection(
+      { selectedTopics: [], enabledModes: [], useExpandedBank: true },
+      partialManifest,
+      { allowFallback: true }
+    );
+    assert.deepEqual(keepEmptyTopics, {
+      selectedTopics: [],
+      enabledModes: [],
+      changed: false,
+    });
+
+    // Stale/unknown or 0-question topics fall back to present_simple (or first available)
+    const staleTopicRec = reconcileSelection(
+      { selectedTopics: ['deleted_topic', 'empty_topic'], enabledModes: ['fill'], useExpandedBank: true },
+      partialManifest,
+      { allowFallback: true }
+    );
+    assert.deepEqual(staleTopicRec, {
+      selectedTopics: ['present_simple'],
+      enabledModes: ['fill'],
+      changed: true,
+    });
+
+    // Core bank (useExpandedBank: false) prunes core-empty topics and modes
+    const coreBankRec = reconcileSelection(
+      { selectedTopics: ['cond_1'], enabledModes: ['fill', 'error'], useExpandedBank: false },
+      partialManifest,
+      { allowFallback: true }
+    );
+    assert.deepEqual(coreBankRec, {
+      selectedTopics: ['present_simple'],
+      enabledModes: ['mc', 'order'],
+      changed: true,
+    });
   });
 });
 
